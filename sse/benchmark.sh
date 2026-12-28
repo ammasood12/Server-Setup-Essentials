@@ -505,168 +505,189 @@ run_proxy_speedtest() {
         return 0
     fi
 
+    local services=("ipinfo" "ipwhois" "ip-api" "cloudflare")
     local test_url="https://speed.cloudflare.com/__down?bytes=${size_bytes}"
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    trap 'rm -rf "$tmp_dir"; trap - RETURN' RETURN
 
-    # Single proxy mode: detailed per-service region check + progress bar download test
-    if [[ ${#proxies[@]} -eq 1 ]]; then
-        local parsed proxy_url auth host
-        parsed=$(parse_proxy_entry "${proxies[0]}" "$proxy_type")
+    local proxy_urls=() proxy_auths=() proxy_hosts=()
+    local entry parsed proxy_url auth host
+    for entry in "${proxies[@]}"; do
+        parsed=$(parse_proxy_entry "$entry" "$proxy_type")
         IFS='|' read -r proxy_url auth host <<< "$parsed"
+        proxy_urls+=("$proxy_url")
+        proxy_auths+=("$auth")
+        proxy_hosts+=("$host")
+    done
 
-        sub_section "PROXY REGION CHECK (${host})"
+    # ===== Phase 1: Parallel Region Checks (all 4 services per proxy) =====
+    sub_section "PROXY REGION CHECK (${#proxies[@]} proxy(ies), 4 services in parallel)"
+    echo -e "${GRAY}   Fetching region data from ipinfo, ipwhois, ip-api, cloudflare...${RESET}"
 
-        local service res state payload ip cc city asn status_str
-        local ip_len=2 cc_len=7 city_len=4 asn_len=9
-        local rows=()
-        for service in ipinfo ipwhois ip-api cloudflare; do
-            res=$(query_proxy_region_service "$service" "$proxy_url" "$auth" || true)
-            state="${res%%|*}"
-            payload="${res#*|}"
+    local i svc
+    for (( i=0; i<${#proxies[@]}; i++ )); do
+        for svc in "${services[@]}"; do
+            (
+                query_proxy_region_service "$svc" "${proxy_urls[$i]}" "${proxy_auths[$i]}" \
+                    > "${tmp_dir}/${i}_${svc}.res" 2>/dev/null || true
+            ) &
+        done
+    done
+    wait
+
+    local ip_len=2 cc_len=7 city_len=4 asn_len=9
+    local proxy_region_rows=() proxy_match_labels=() proxy_match_colors=()
+    local agree_count=0 mismatch_count=0 region_fail_count=0
+
+    for (( i=0; i<${#proxies[@]}; i++ )); do
+        local countries_seen="" ok_for_proxy=0
+        local res state payload ip cc city asn status_str
+        for svc in "${services[@]}"; do
+            res=""
+            [[ -f "${tmp_dir}/${i}_${svc}.res" ]] && res=$(cat "${tmp_dir}/${i}_${svc}.res")
+            if [[ -z "$res" ]]; then
+                state="ERR"; payload="no response"
+            else
+                state="${res%%|*}"
+                payload="${res#*|}"
+            fi
+
             if [[ "$state" == "OK" ]]; then
                 IFS=$'\t' read -r ip cc city asn <<< "$payload"
                 status_str="OK"
+                ok_for_proxy=$((ok_for_proxy + 1))
+                if [[ -n "$cc" && "$cc" != "-" ]]; then
+                    if [[ ",${countries_seen}," != *",${cc},"* ]]; then
+                        countries_seen="${countries_seen:+${countries_seen}, }${cc}"
+                    fi
+                fi
             else
                 ip="-"; cc="-"; city="-"; asn="-"
                 status_str="FAILED (${payload})"
             fi
+
             (( ${#ip} > ip_len )) && ip_len=${#ip}
             (( ${#cc} > cc_len )) && cc_len=${#cc}
             (( ${#city} > city_len )) && city_len=${#city}
             (( ${#asn} > asn_len )) && asn_len=${#asn}
-            rows+=("${service}|${ip}|${cc}|${city}|${asn}|${state}|${status_str}")
+            proxy_region_rows+=("${i}|${svc}|${ip}|${cc}|${city}|${asn}|${state}|${status_str}")
         done
 
-        local width=$(( 12 + ip_len + 2 + cc_len + 2 + city_len + 2 + asn_len + 2 + 24 ))
-        printf "${BOLD}%-10s  %-${ip_len}s  %-${cc_len}s  %-${city_len}s  %-${asn_len}s  %s${RESET}\n" \
-            "SERVICE" "IP" "COUNTRY" "CITY" "ASN / ISP" "STATUS"
-        printf '%*s\n' "$width" '' | tr ' ' '-'
+        if [[ $ok_for_proxy -eq 0 ]]; then
+            proxy_match_labels+=("All failed")
+            proxy_match_colors+=("$RED")
+            region_fail_count=$((region_fail_count + 1))
+        elif [[ "$countries_seen" == *,* ]]; then
+            proxy_match_labels+=("Mismatch: ${countries_seen}")
+            proxy_match_colors+=("$YELLOW")
+            mismatch_count=$((mismatch_count + 1))
+        else
+            proxy_match_labels+=("All agree: ${countries_seen:-?}")
+            proxy_match_colors+=("$GREEN")
+            agree_count=$((agree_count + 1))
+        fi
+    done
 
-        local row color
-        for row in "${rows[@]}"; do
-            IFS='|' read -r service ip cc city asn state status_str <<< "$row"
+    local region_width=$(( 10 + 2 + ip_len + 2 + cc_len + 2 + city_len + 2 + asn_len + 2 + 16 ))
+    echo
+    printf "${BOLD}%-10s  %-${ip_len}s  %-${cc_len}s  %-${city_len}s  %-${asn_len}s  %s${RESET}\n" \
+        "SERVICE" "IP" "COUNTRY" "CITY" "ASN / ISP" "STATUS"
+
+    local r_idx row color
+    for (( i=0; i<${#proxies[@]}; i++ )); do
+        local label=" ${proxy_hosts[$i]} (${proxy_match_labels[$i]}) "
+        local label_len=${#label}
+        local side=$(( (region_width - label_len) / 2 ))
+        (( side < 3 )) && side=3
+        local right_side=$(( region_width - label_len - side ))
+        (( right_side < 3 )) && right_side=3
+
+        printf "${CYAN}%s${RESET}${proxy_match_colors[$i]}${BOLD}%s${RESET}${CYAN}%s${RESET}\n" \
+            "$(printf '%*s' "$side" '' | tr ' ' '-')" \
+            "$label" \
+            "$(printf '%*s' "$right_side" '' | tr ' ' '-')"
+
+        for row in "${proxy_region_rows[@]}"; do
+            IFS='|' read -r r_idx svc ip cc city asn state status_str <<< "$row"
+            [[ "$r_idx" != "$i" ]] && continue
             if [[ "$state" == "OK" ]]; then
                 color="$GREEN"
             else
                 color="$RED"
             fi
             printf "%-10s  %-${ip_len}s  %-${cc_len}s  %-${city_len}s  %-${asn_len}s  ${color}%s${RESET}\n" \
-                "$service" "$ip" "$cc" "$city" "$asn" "$status_str"
+                "$svc" "$ip" "$cc" "$city" "$asn" "$status_str"
         done
-        printf '%*s\n' "$width" '' | tr ' ' '-'
+    done
+    printf '%*s\n' "$region_width" '' | tr ' ' '-'
 
-        if [[ "$download_mb" -gt 0 ]]; then
-            sub_section "DOWNLOAD SPEED TEST (${download_mb} MB)"
-            local dl_args=(-x "$proxy_url" -L --progress-bar -o /dev/null
+    # ===== Phase 2: Sequential Download Speed Tests =====
+    local dl_ok_count=0
+    if [[ "$download_mb" -gt 0 ]]; then
+        sub_section "DOWNLOAD SPEED TEST (${download_mb} MB)"
+        local dl_rows=()
+        local host_len=5 dl_len=10 ttfb_len=6 time_len=6 speed_len=9 mbps_len=11
+
+        for (( i=0; i<${#proxies[@]}; i++ )); do
+            host="${proxy_hosts[$i]}"
+            echo -e "   ${CYAN}[$((i + 1))/${#proxies[@]}]${RESET} Testing download speed for ${host}..."
+
+            local dl_args=(-fsS --connect-timeout 10 --max-time 120 -x "${proxy_urls[$i]}" -L -o /dev/null
                 -w "%{size_download} %{time_starttransfer} %{time_total} %{speed_download}")
-            [[ -n "$auth" ]] && dl_args+=(-U "$auth")
+            [[ -n "${proxy_auths[$i]}" ]] && dl_args+=(-U "${proxy_auths[$i]}")
 
-            local metrics=""
-            if metrics=$(curl "${dl_args[@]}" "$test_url"); then
-                local bytes ttfb elapsed bps mb_s mbps
+            local metrics="" dl_size="-" dl_ttfb="-" dl_time="-" dl_speed="-" dl_mbps="-" dl_status="FAILED"
+            if metrics=$(curl "${dl_args[@]}" "$test_url" 2>/dev/null) && [[ -n "$metrics" ]]; then
+                local bytes ttfb elapsed bps
                 read -r bytes ttfb elapsed bps <<< "$metrics"
-                mb_s=$(awk -v b="$bps" 'BEGIN { printf "%.2f", b / 1048576 }')
-                mbps=$(awk -v b="$bps" 'BEGIN { printf "%.2f", (b * 8) / 1000000 }')
-                echo
-                echo -e "   ${GREEN}Downloaded:${RESET} $(awk -v b="$bytes" 'BEGIN { printf "%.2f MB", b / 1000000 }')"
-                echo -e "   ${GREEN}TTFB:${RESET}       ${ttfb}s"
-                echo -e "   ${GREEN}Time:${RESET}       ${elapsed}s"
-                echo -e "   ${GREEN}Avg Speed:${RESET}  ${BOLD}${mb_s} MB/s${RESET} (${mbps} Mbps)"
-                log_ok "Proxy speed test completed"
-            else
-                log_error "Proxy download speed test failed"
+                dl_size=$(awk -v b="$bytes" 'BEGIN { printf "%.2f MB", b / 1000000 }')
+                dl_ttfb=$(awk -v t="$ttfb" 'BEGIN { printf "%.2fs", t }')
+                dl_time=$(awk -v t="$elapsed" 'BEGIN { printf "%.2fs", t }')
+                dl_speed=$(awk -v b="$bps" 'BEGIN { printf "%.2f MB/s", b / 1048576 }')
+                dl_mbps=$(awk -v b="$bps" 'BEGIN { printf "%.2f Mbps", (b * 8) / 1000000 }')
+                dl_status="OK"
+                dl_ok_count=$((dl_ok_count + 1))
             fi
-        fi
-        return 0
+
+            (( ${#host} > host_len )) && host_len=${#host}
+            (( ${#dl_size} > dl_len )) && dl_len=${#dl_size}
+            (( ${#dl_ttfb} > ttfb_len )) && ttfb_len=${#dl_ttfb}
+            (( ${#dl_time} > time_len )) && time_len=${#dl_time}
+            (( ${#dl_speed} > speed_len )) && speed_len=${#dl_speed}
+            (( ${#dl_mbps} > mbps_len )) && mbps_len=${#dl_mbps}
+
+            dl_rows+=("${host}|${dl_size}|${dl_ttfb}|${dl_time}|${dl_speed}|${dl_mbps}|${dl_status}")
+        done
+
+        local dl_width=$(( host_len + 2 + dl_len + 2 + ttfb_len + 2 + time_len + 2 + speed_len + 2 + mbps_len + 2 + 6 ))
+        echo
+        printf "${BOLD}%-${host_len}s  %-${dl_len}s  %-${ttfb_len}s  %-${time_len}s  %-${speed_len}s  %-${mbps_len}s  %s${RESET}\n" \
+            "PROXY" "DOWNLOADED" "TTFB" "TIME" "AVG SPEED" "MBPS" "STATUS"
+        printf '%*s\n' "$dl_width" '' | tr ' ' '-'
+
+        for row in "${dl_rows[@]}"; do
+            IFS='|' read -r host dl_size dl_ttfb dl_time dl_speed dl_mbps dl_status <<< "$row"
+            if [[ "$dl_status" == "OK" ]]; then
+                color="$GREEN"
+            else
+                color="$RED"
+            fi
+            printf "%-${host_len}s  %-${dl_len}s  %-${ttfb_len}s  %-${time_len}s  %-${speed_len}s  %-${mbps_len}s  ${color}%s${RESET}\n" \
+                "$host" "$dl_size" "$dl_ttfb" "$dl_time" "$dl_speed" "$dl_mbps" "$dl_status"
+        done
+        printf '%*s\n' "$dl_width" '' | tr ' ' '-'
     fi
 
-    # Multi-proxy mode: check each proxy and display unified summary table
-    sub_section "Testing ${#proxies[@]} proxies (protocol: ${proxy_type}, download: ${download_mb} MB)"
     echo
-
-    local summary_rows=()
-    local host_len=5 ip_len=2 cc_len=2 city_len=4 asn_len=9 speed_len=5
-    local idx=0 ok_count=0 fail_count=0
-    local entry parsed proxy_url auth host
-
-    for entry in "${proxies[@]}"; do
-        idx=$((idx + 1))
-        parsed=$(parse_proxy_entry "$entry" "$proxy_type")
-        IFS='|' read -r proxy_url auth host <<< "$parsed"
-        echo -e "   ${CYAN}[${idx}/${#proxies[@]}]${RESET} Testing ${host}..."
-
-        local ip="-" cc="-" city="-" asn="-" region_ok=0
-        local service res state payload
-        for service in ipinfo ipwhois ip-api cloudflare; do
-            res=$(query_proxy_region_service "$service" "$proxy_url" "$auth" || true)
-            state="${res%%|*}"
-            payload="${res#*|}"
-            if [[ "$state" == "OK" ]]; then
-                IFS=$'\t' read -r ip cc city asn <<< "$payload"
-                region_ok=1
-                break
-            fi
-        done
-
-        local speed_disp="-" speed_ok=0
-        if [[ "$download_mb" -gt 0 ]]; then
-            local dl_args=(-fsS --connect-timeout 10 --max-time 60 -x "$proxy_url" -L -o /dev/null
-                -w "%{speed_download}")
-            [[ -n "$auth" ]] && dl_args+=(-U "$auth")
-
-            local bps=""
-            if bps=$(curl "${dl_args[@]}" "$test_url" 2>/dev/null) && [[ -n "$bps" ]]; then
-                speed_disp=$(awk -v b="$bps" 'BEGIN { printf "%.2f MB/s", b / 1048576 }')
-                speed_ok=1
-            fi
-        fi
-
-        local row_status="FAILED"
-        if [[ $region_ok -eq 1 && ( "$download_mb" -eq 0 || $speed_ok -eq 1 ) ]]; then
-            row_status="OK"
-            ok_count=$((ok_count + 1))
-        elif [[ $region_ok -eq 1 || $speed_ok -eq 1 ]]; then
-            row_status="PARTIAL"
-            ok_count=$((ok_count + 1))
-        else
-            fail_count=$((fail_count + 1))
-        fi
-
-        # Truncate very long ASN/ISP strings for tidy table alignment
-        if (( ${#asn} > 28 )); then
-            asn="${asn:0:25}..."
-        fi
-
-        (( ${#host} > host_len )) && host_len=${#host}
-        (( ${#ip} > ip_len )) && ip_len=${#ip}
-        (( ${#cc} > cc_len )) && cc_len=${#cc}
-        (( ${#city} > city_len )) && city_len=${#city}
-        (( ${#asn} > asn_len )) && asn_len=${#asn}
-        (( ${#speed_disp} > speed_len )) && speed_len=${#speed_disp}
-
-        summary_rows+=("${host}|${ip}|${cc}|${city}|${asn}|${speed_disp}|${row_status}")
-    done
-
-    echo
-    local total_width=$(( host_len + 2 + ip_len + 2 + cc_len + 2 + city_len + 2 + asn_len + 2 + speed_len + 2 + 8 ))
-    printf "${BOLD}%-${host_len}s  %-${ip_len}s  %-${cc_len}s  %-${city_len}s  %-${asn_len}s  %-${speed_len}s  %s${RESET}\n" \
-        "PROXY" "IP" "CC" "CITY" "ASN / ISP" "SPEED" "STATUS"
-    printf '%*s\n' "$total_width" '' | tr ' ' '-'
-
-    local row r_host r_ip r_cc r_city r_asn r_speed r_status r_color
-    for row in "${summary_rows[@]}"; do
-        IFS='|' read -r r_host r_ip r_cc r_city r_asn r_speed r_status <<< "$row"
-        case "$r_status" in
-            OK)      r_color="$GREEN" ;;
-            PARTIAL) r_color="$YELLOW" ;;
-            *)       r_color="$RED" ;;
-        esac
-        printf "%-${host_len}s  %-${ip_len}s  %-${cc_len}s  %-${city_len}s  %-${asn_len}s  %-${speed_len}s  ${r_color}%s${RESET}\n" \
-            "$r_host" "$r_ip" "$r_cc" "$r_city" "$r_asn" "$r_speed" "$r_status"
-    done
-    printf '%*s\n' "$total_width" '' | tr ' ' '-'
-    printf "Total: %d | ${GREEN}OK/Partial: %d${RESET} | ${RED}Failed: %d${RESET}\n\n" \
-        "${#proxies[@]}" "$ok_count" "$fail_count"
-    log_ok "Multi-proxy test completed"
+    if [[ "$download_mb" -gt 0 ]]; then
+        printf "Total: %d | ${GREEN}All Agree: %d${RESET} | ${YELLOW}Mismatch: %d${RESET} | ${RED}Region Failed: %d${RESET} | Download OK: %d/%d\n\n" \
+            "${#proxies[@]}" "$agree_count" "$mismatch_count" "$region_fail_count" "$dl_ok_count" "${#proxies[@]}"
+    else
+        printf "Total: %d | ${GREEN}All Agree: %d${RESET} | ${YELLOW}Mismatch: %d${RESET} | ${RED}Region Failed: %d${RESET}\n\n" \
+            "${#proxies[@]}" "$agree_count" "$mismatch_count" "$region_fail_count"
+    fi
+    log_ok "Proxy check completed"
 }
 
 run_download_test() {
