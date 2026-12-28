@@ -374,35 +374,27 @@ run_speedtest() {
     esac
 }
 
-run_proxy_speedtest() {
-    section_title "Proxy Region & Speed Test"
+parse_proxy_entry() {
+    local raw="$1"
+    local default_proto="$2"
+    local proto="$default_proto" rest="" host="" auth=""
 
-    ensure_command "curl" "curl"
-    ensure_command "jq" "jq"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
 
-    local proxy_input proxy_type auth="" host="" proxy_url=""
-    local download_mb size_bytes
-
-    echo
-    echo -e "${GRAY}   Supported formats: user:pass@host:port | ip:port:user:pass | host:port${RESET}"
-    read -rp "   Enter proxy: " proxy_input
-    proxy_input="${proxy_input#"${proxy_input%%[![:space:]]*}"}"
-    proxy_input="${proxy_input%"${proxy_input##*[![:space:]]}"}"
-
-    if [[ -z "$proxy_input" ]]; then
-        log_warn "No proxy entered. Cancelled."
-        return 0
+    if [[ "$raw" =~ ^(socks5h|socks5|socks4a|socks4|https|http)://(.+)$ ]]; then
+        proto="${BASH_REMATCH[1]}"
+        rest="${BASH_REMATCH[2]}"
+    else
+        rest="$raw"
     fi
 
-    read -rp "   Protocol [socks5h/http] (default: socks5h): " proxy_type
-    proxy_type="${proxy_type:-socks5h}"
-
-    if [[ "$proxy_input" == *@* ]]; then
-        auth="${proxy_input%@*}"
-        host="${proxy_input##*@}"
+    if [[ "$rest" == *@* ]]; then
+        auth="${rest%@*}"
+        host="${rest##*@}"
     else
         local p1="" p2="" p3="" p4=""
-        IFS=: read -r p1 p2 p3 p4 <<< "$proxy_input"
+        IFS=: read -r p1 p2 p3 p4 <<< "$rest"
         if [[ -n "$p3" || -n "$p4" ]]; then
             host="${p1}:${p2}"
             auth="${p3}:${p4}"
@@ -412,90 +404,269 @@ run_proxy_speedtest() {
         fi
     fi
 
-    proxy_url="${proxy_type}://${host}"
+    echo "${proto}://${host}|${auth}|${host}"
+}
 
-    read -rp "   Download test size in MB (default: 50): " download_mb
+query_proxy_region_service() {
+    local service="$1"
+    local proxy_url="$2"
+    local auth="$3"
+    local url="" jq_expr=""
+
+    case "$service" in
+        ipinfo)
+            url="https://ipinfo.io/json"
+            jq_expr='[.ip,.country,.city,.org]'
+            ;;
+        ipwhois)
+            url="https://ipwho.is/"
+            jq_expr='[.ip,.country_code,.city,.connection.isp]'
+            ;;
+        ip-api)
+            url="http://ip-api.com/json"
+            jq_expr='[.query,.countryCode,.city,.as]'
+            ;;
+        cloudflare)
+            url="https://www.cloudflare.com/cdn-cgi/trace"
+            jq_expr=""
+            ;;
+    esac
+
+    local curl_args=(-fsSL --connect-timeout 10 --max-time 15 -x "$proxy_url")
+    if [[ -n "$auth" ]]; then
+        curl_args+=(-U "$auth")
+    fi
+
+    local resp="" err_file rc=0
+    err_file=$(mktemp)
+    resp=$(curl "${curl_args[@]}" "$url" 2>"$err_file") || rc=$?
+    local err_msg=""
+    if [[ -s "$err_file" ]]; then
+        err_msg=$(head -n1 "$err_file" | tr -d '\r' | sed 's/curl: ([0-9]*) *//')
+    fi
+    rm -f "$err_file"
+
+    if [[ $rc -ne 0 ]] || [[ -z "$resp" ]]; then
+        echo "ERR|${err_msg:-curl exit $rc}"
+        return 1
+    fi
+
+    resp=$(printf '%s' "$resp" | tr -d '\r')
+    local val=""
+    if [[ "$service" == "cloudflare" ]]; then
+        val=$(printf '%s\n' "$resp" | awk -F= '/^ip=/{ip=$2}/^loc=/{loc=$2}/^colo=/{colo=$2}END{if(ip!="") printf "%s\t%s\t-\tCDN: %s",ip,loc,colo}')
+    else
+        val=$(printf '%s' "$resp" | jq -er "$jq_expr | map(if . == null or . == \"\" then \"-\" else tostring end) | @tsv" 2>/dev/null || true)
+    fi
+
+    if [[ -n "$val" ]]; then
+        echo "OK|${val}"
+        return 0
+    else
+        echo "ERR|parse error"
+        return 1
+    fi
+}
+
+run_proxy_speedtest() {
+    section_title "Proxy Region & Speed Test"
+
+    ensure_command "curl" "curl"
+    ensure_command "jq" "jq"
+
+    local proxy_type download_mb size_bytes
+
+    echo
+    echo -e "${GRAY}   Supported formats: user:pass@host:port | ip:port:user:pass | host:port${RESET}"
+    echo -e "${GRAY}   Optional prefix:   socks5h:// | socks5:// | http:// | https://${RESET}"
+    read -rp "   Default protocol [socks5h/http] (default: socks5h): " proxy_type
+    proxy_type="${proxy_type:-socks5h}"
+
+    read -rp "   Download test size in MB (default: 50, 0 = region only): " download_mb
     download_mb="${download_mb:-50}"
-    if [[ ! "$download_mb" =~ ^[0-9]+$ ]] || [[ "$download_mb" -le 0 ]]; then
+    if [[ ! "$download_mb" =~ ^[0-9]+$ ]]; then
         log_warn "Invalid size entered, using 50 MB"
         download_mb=50
     fi
     size_bytes=$((download_mb * 1000000))
 
-    local curl_auth_args=()
-    if [[ -n "$auth" ]]; then
-        curl_auth_args=(-U "$auth")
+    echo
+    echo -e "${CYAN}   Enter proxy/proxies (space, comma, or one per line; finish with Ctrl-D):${RESET}"
+    local raw_input=""
+    raw_input=$(cat || true)
+
+    local normalized
+    normalized=$(printf '%s' "$raw_input" | tr ',' ' ' | tr '\r' ' ' | tr '\n' ' ')
+    local proxies=()
+    read -r -a proxies <<< "$normalized"
+
+    if [[ ${#proxies[@]} -eq 0 ]]; then
+        log_warn "No proxy entered. Cancelled."
+        return 0
     fi
 
-    sub_section "PROXY REGION CHECK"
+    local test_url="https://speed.cloudflare.com/__down?bytes=${size_bytes}"
 
-    local output
-    output=$(
-        printf 'SERVICE\tIP\tCOUNTRY\tCITY\tASN / ISP\tSTATUS\n'
-        local service url jq_expr resp val
+    # Single proxy mode: detailed per-service region check + progress bar download test
+    if [[ ${#proxies[@]} -eq 1 ]]; then
+        local parsed proxy_url auth host
+        parsed=$(parse_proxy_entry "${proxies[0]}" "$proxy_type")
+        IFS='|' read -r proxy_url auth host <<< "$parsed"
+
+        sub_section "PROXY REGION CHECK (${host})"
+
+        local service res state payload ip cc city asn status_str
+        local ip_len=2 cc_len=7 city_len=4 asn_len=9
+        local rows=()
         for service in ipinfo ipwhois ip-api cloudflare; do
-            case "$service" in
-                ipinfo)
-                    url="https://ipinfo.io/json"
-                    jq_expr='[.ip,.country,.city,.org]'
-                    ;;
-                ipwhois)
-                    url="https://ipwho.is/"
-                    jq_expr='[.ip,.country_code,.city,.connection.isp]'
-                    ;;
-                ip-api)
-                    url="http://ip-api.com/json"
-                    jq_expr='[.query,.countryCode,.city,.as]'
-                    ;;
-                cloudflare)
-                    url="https://www.cloudflare.com/cdn-cgi/trace"
-                    jq_expr=""
-                    ;;
-            esac
-
-            if resp=$(curl -fsS --max-time 15 -x "$proxy_url" "${curl_auth_args[@]}" "$url" 2>/dev/null); then
-                if [[ "$service" == "cloudflare" ]]; then
-                    val=$(echo "$resp" | awk -F= '/^ip=/{ip=$2}/^loc=/{loc=$2}/^colo=/{colo=$2}END{if(ip!="") printf "%s\t%s\t-\tCDN: %s",ip,loc,colo}')
-                else
-                    val=$(echo "$resp" | jq -er "$jq_expr | map(. // \"-\") | @tsv" 2>/dev/null || true)
-                fi
-
-                if [[ -n "$val" ]]; then
-                    printf '%s\t%s\tOK\n' "$service" "$val"
-                else
-                    printf '%s\t-\t-\t-\t-\tFAILED\n' "$service"
-                fi
+            res=$(query_proxy_region_service "$service" "$proxy_url" "$auth" || true)
+            state="${res%%|*}"
+            payload="${res#*|}"
+            if [[ "$state" == "OK" ]]; then
+                IFS=$'\t' read -r ip cc city asn <<< "$payload"
+                status_str="OK"
             else
-                printf '%s\t-\t-\t-\t-\tFAILED\n' "$service"
+                ip="-"; cc="-"; city="-"; asn="-"
+                status_str="FAILED (${payload})"
+            fi
+            (( ${#ip} > ip_len )) && ip_len=${#ip}
+            (( ${#cc} > cc_len )) && cc_len=${#cc}
+            (( ${#city} > city_len )) && city_len=${#city}
+            (( ${#asn} > asn_len )) && asn_len=${#asn}
+            rows+=("${service}|${ip}|${cc}|${city}|${asn}|${state}|${status_str}")
+        done
+
+        local width=$(( 12 + ip_len + 2 + cc_len + 2 + city_len + 2 + asn_len + 2 + 24 ))
+        printf "${BOLD}%-10s  %-${ip_len}s  %-${cc_len}s  %-${city_len}s  %-${asn_len}s  %s${RESET}\n" \
+            "SERVICE" "IP" "COUNTRY" "CITY" "ASN / ISP" "STATUS"
+        printf '%*s\n' "$width" '' | tr ' ' '-'
+
+        local row color
+        for row in "${rows[@]}"; do
+            IFS='|' read -r service ip cc city asn state status_str <<< "$row"
+            if [[ "$state" == "OK" ]]; then
+                color="$GREEN"
+            else
+                color="$RED"
+            fi
+            printf "%-10s  %-${ip_len}s  %-${cc_len}s  %-${city_len}s  %-${asn_len}s  ${color}%s${RESET}\n" \
+                "$service" "$ip" "$cc" "$city" "$asn" "$status_str"
+        done
+        printf '%*s\n' "$width" '' | tr ' ' '-'
+
+        if [[ "$download_mb" -gt 0 ]]; then
+            sub_section "DOWNLOAD SPEED TEST (${download_mb} MB)"
+            local dl_args=(-x "$proxy_url" -L --progress-bar -o /dev/null
+                -w "%{size_download} %{time_starttransfer} %{time_total} %{speed_download}")
+            [[ -n "$auth" ]] && dl_args+=(-U "$auth")
+
+            local metrics=""
+            if metrics=$(curl "${dl_args[@]}" "$test_url"); then
+                local bytes ttfb elapsed bps mb_s mbps
+                read -r bytes ttfb elapsed bps <<< "$metrics"
+                mb_s=$(awk -v b="$bps" 'BEGIN { printf "%.2f", b / 1048576 }')
+                mbps=$(awk -v b="$bps" 'BEGIN { printf "%.2f", (b * 8) / 1000000 }')
+                echo
+                echo -e "   ${GREEN}Downloaded:${RESET} $(awk -v b="$bytes" 'BEGIN { printf "%.2f MB", b / 1000000 }')"
+                echo -e "   ${GREEN}TTFB:${RESET}       ${ttfb}s"
+                echo -e "   ${GREEN}Time:${RESET}       ${elapsed}s"
+                echo -e "   ${GREEN}Avg Speed:${RESET}  ${BOLD}${mb_s} MB/s${RESET} (${mbps} Mbps)"
+                log_ok "Proxy speed test completed"
+            else
+                log_error "Proxy download speed test failed"
+            fi
+        fi
+        return 0
+    fi
+
+    # Multi-proxy mode: check each proxy and display unified summary table
+    sub_section "Testing ${#proxies[@]} proxies (protocol: ${proxy_type}, download: ${download_mb} MB)"
+    echo
+
+    local summary_rows=()
+    local host_len=5 ip_len=2 cc_len=2 city_len=4 asn_len=9 speed_len=5
+    local idx=0 ok_count=0 fail_count=0
+    local entry parsed proxy_url auth host
+
+    for entry in "${proxies[@]}"; do
+        idx=$((idx + 1))
+        parsed=$(parse_proxy_entry "$entry" "$proxy_type")
+        IFS='|' read -r proxy_url auth host <<< "$parsed"
+        echo -e "   ${CYAN}[${idx}/${#proxies[@]}]${RESET} Testing ${host}..."
+
+        local ip="-" cc="-" city="-" asn="-" region_ok=0
+        local service res state payload
+        for service in ipinfo ipwhois ip-api cloudflare; do
+            res=$(query_proxy_region_service "$service" "$proxy_url" "$auth" || true)
+            state="${res%%|*}"
+            payload="${res#*|}"
+            if [[ "$state" == "OK" ]]; then
+                IFS=$'\t' read -r ip cc city asn <<< "$payload"
+                region_ok=1
+                break
             fi
         done
-    )
 
-    if command -v column >/dev/null 2>&1; then
-        echo "$output" | column -t -s $'\t'
-    else
-        echo "$output"
-    fi
+        local speed_disp="-" speed_ok=0
+        if [[ "$download_mb" -gt 0 ]]; then
+            local dl_args=(-fsS --connect-timeout 10 --max-time 60 -x "$proxy_url" -L -o /dev/null
+                -w "%{speed_download}")
+            [[ -n "$auth" ]] && dl_args+=(-U "$auth")
 
-    sub_section "DOWNLOAD SPEED TEST (${download_mb} MB)"
-    local test_url="https://speed.cloudflare.com/__down?bytes=${size_bytes}"
-    local metrics=""
-    if metrics=$(curl -x "$proxy_url" "${curl_auth_args[@]}" -L --progress-bar -o /dev/null \
-        -w "%{size_download} %{time_starttransfer} %{time_total} %{speed_download}" \
-        "$test_url"); then
-        local bytes ttfb elapsed bps mb_s mbps
-        read -r bytes ttfb elapsed bps <<< "$metrics"
-        mb_s=$(awk -v b="$bps" 'BEGIN { printf "%.2f", b / 1048576 }')
-        mbps=$(awk -v b="$bps" 'BEGIN { printf "%.2f", (b * 8) / 1000000 }')
-        echo
-        echo -e "   ${GREEN}Downloaded:${RESET} $(awk -v b="$bytes" 'BEGIN { printf "%.2f MB", b / 1000000 }')"
-        echo -e "   ${GREEN}TTFB:${RESET}       ${ttfb}s"
-        echo -e "   ${GREEN}Time:${RESET}       ${elapsed}s"
-        echo -e "   ${GREEN}Avg Speed:${RESET}  ${BOLD}${mb_s} MB/s${RESET} (${mbps} Mbps)"
-        log_ok "Proxy speed test completed"
-    else
-        log_error "Proxy download speed test failed"
-    fi
+            local bps=""
+            if bps=$(curl "${dl_args[@]}" "$test_url" 2>/dev/null) && [[ -n "$bps" ]]; then
+                speed_disp=$(awk -v b="$bps" 'BEGIN { printf "%.2f MB/s", b / 1048576 }')
+                speed_ok=1
+            fi
+        fi
+
+        local row_status="FAILED"
+        if [[ $region_ok -eq 1 && ( "$download_mb" -eq 0 || $speed_ok -eq 1 ) ]]; then
+            row_status="OK"
+            ok_count=$((ok_count + 1))
+        elif [[ $region_ok -eq 1 || $speed_ok -eq 1 ]]; then
+            row_status="PARTIAL"
+            ok_count=$((ok_count + 1))
+        else
+            fail_count=$((fail_count + 1))
+        fi
+
+        # Truncate very long ASN/ISP strings for tidy table alignment
+        if (( ${#asn} > 28 )); then
+            asn="${asn:0:25}..."
+        fi
+
+        (( ${#host} > host_len )) && host_len=${#host}
+        (( ${#ip} > ip_len )) && ip_len=${#ip}
+        (( ${#cc} > cc_len )) && cc_len=${#cc}
+        (( ${#city} > city_len )) && city_len=${#city}
+        (( ${#asn} > asn_len )) && asn_len=${#asn}
+        (( ${#speed_disp} > speed_len )) && speed_len=${#speed_disp}
+
+        summary_rows+=("${host}|${ip}|${cc}|${city}|${asn}|${speed_disp}|${row_status}")
+    done
+
+    echo
+    local total_width=$(( host_len + 2 + ip_len + 2 + cc_len + 2 + city_len + 2 + asn_len + 2 + speed_len + 2 + 8 ))
+    printf "${BOLD}%-${host_len}s  %-${ip_len}s  %-${cc_len}s  %-${city_len}s  %-${asn_len}s  %-${speed_len}s  %s${RESET}\n" \
+        "PROXY" "IP" "CC" "CITY" "ASN / ISP" "SPEED" "STATUS"
+    printf '%*s\n' "$total_width" '' | tr ' ' '-'
+
+    local row r_host r_ip r_cc r_city r_asn r_speed r_status r_color
+    for row in "${summary_rows[@]}"; do
+        IFS='|' read -r r_host r_ip r_cc r_city r_asn r_speed r_status <<< "$row"
+        case "$r_status" in
+            OK)      r_color="$GREEN" ;;
+            PARTIAL) r_color="$YELLOW" ;;
+            *)       r_color="$RED" ;;
+        esac
+        printf "%-${host_len}s  %-${ip_len}s  %-${cc_len}s  %-${city_len}s  %-${asn_len}s  %-${speed_len}s  ${r_color}%s${RESET}\n" \
+            "$r_host" "$r_ip" "$r_cc" "$r_city" "$r_asn" "$r_speed" "$r_status"
+    done
+    printf '%*s\n' "$total_width" '' | tr ' ' '-'
+    printf "Total: %d | ${GREEN}OK/Partial: %d${RESET} | ${RED}Failed: %d${RESET}\n\n" \
+        "${#proxies[@]}" "$ok_count" "$fail_count"
+    log_ok "Multi-proxy test completed"
 }
 
 run_download_test() {
@@ -628,9 +799,79 @@ run_multi_ping_test() {
         return 0
     fi
 
-    sub_section "Running fping (-a -c ${count}) on ${#targets[@]} target(s)"
+    sub_section "Running fping (-c ${count}) on ${#targets[@]} target(s)"
     echo
-    fping -a -c "$count" "${targets[@]}" || true
+
+    local raw_out
+    raw_out=$(fping -q -c "$count" "${targets[@]}" 2>&1 || true)
+
+    local rows=()
+    local host stats xmt rcv loss min_ms avg_ms max_ms max_host_len=4
+    local unparsed=()
+
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        if [[ "$line" == *": xmt/rcv/%loss ="* ]]; then
+            host="${line%% : *}"
+            stats="${line#* : }"
+
+            xmt=$(sed -nE 's/.*xmt\/rcv\/%loss = ([0-9]+)\/([0-9]+)\/([0-9]+%).*/\1/p' <<< "$stats")
+            rcv=$(sed -nE 's/.*xmt\/rcv\/%loss = ([0-9]+)\/([0-9]+)\/([0-9]+%).*/\2/p' <<< "$stats")
+            loss=$(sed -nE 's/.*xmt\/rcv\/%loss = ([0-9]+)\/([0-9]+)\/([0-9]+%).*/\3/p' <<< "$stats")
+
+            if [[ "$stats" == *"min/avg/max ="* ]]; then
+                min_ms=$(sed -nE 's/.*min\/avg\/max = ([0-9.]+)\/([0-9.]+)\/([0-9.]+).*/\1/p' <<< "$stats")
+                avg_ms=$(sed -nE 's/.*min\/avg\/max = ([0-9.]+)\/([0-9.]+)\/([0-9.]+).*/\2/p' <<< "$stats")
+                max_ms=$(sed -nE 's/.*min\/avg\/max = ([0-9.]+)\/([0-9.]+)\/([0-9.]+).*/\3/p' <<< "$stats")
+            else
+                min_ms="-"
+                avg_ms="-"
+                max_ms="-"
+            fi
+
+            (( ${#host} > max_host_len )) && max_host_len=${#host}
+            rows+=("${host}|${xmt}|${rcv}|${loss}|${min_ms}|${avg_ms}|${max_ms}")
+        else
+            unparsed+=("$line")
+        fi
+    done <<< "$raw_out"
+
+    if [[ ${#rows[@]} -eq 0 ]]; then
+        echo "$raw_out"
+        echo
+        log_warn "Could not parse fping output into a table"
+        return 0
+    fi
+
+    local table_width=$(( max_host_len + 49 ))
+    printf "${BOLD}%-${max_host_len}s  %4s  %4s  %6s  %8s  %8s  %8s${RESET}\n" \
+        "HOST" "XMT" "RCV" "LOSS" "MIN (ms)" "AVG (ms)" "MAX (ms)"
+    printf '%*s\n' "$table_width" '' | tr ' ' '-'
+
+    local row loss_num loss_color
+    for row in "${rows[@]}"; do
+        IFS='|' read -r host xmt rcv loss min_ms avg_ms max_ms <<< "$row"
+        loss_num="${loss%%%}"
+        if [[ "$loss_num" == "0" ]]; then
+            loss_color="$GREEN"
+        elif [[ "$loss_num" == "100" ]]; then
+            loss_color="$RED"
+        else
+            loss_color="$YELLOW"
+        fi
+
+        printf "%-${max_host_len}s  %4s  %4s  ${loss_color}%6s${RESET}  %8s  %8s  %8s\n" \
+            "$host" "$xmt" "$rcv" "$loss" "$min_ms" "$avg_ms" "$max_ms"
+    done
+
+    printf '%*s\n' "$table_width" '' | tr ' ' '-'
+
+    if [[ ${#unparsed[@]} -gt 0 ]]; then
+        echo
+        log_warn "Other output:"
+        printf '   %s\n' "${unparsed[@]}"
+    fi
+
     echo
     log_ok "Multi-ping test completed"
 }
