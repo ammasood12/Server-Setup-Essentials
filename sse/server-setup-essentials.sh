@@ -20,7 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 for module in "$SCRIPT_DIR"/*.sh; do
     if [[ -f "$module" ]]; then
         local_name="$(basename "$module")"
-        if [[ "$local_name" =~ ^(benchmark|common|display|hostname|logs|network|packages|swap|timezone)\.sh$ ]]; then
+        if [[ "$local_name" =~ ^(benchmark|certs|common|display|hostname|logs|network|packages|swap|timezone)\.sh$ ]]; then
             source "$module"
         fi
     fi
@@ -159,11 +159,13 @@ main_menu() {
         printf "   ${GREEN}%-${col1_width}s${RESET}" "5) Change Server Hostname"
         printf "   ${CYAN}%-${col2_width}s${RESET}\n" "10) System Update & Upgrade"
         
-        printf "   ${RED}%-${col1_width}s${RESET}" "0) Exit"
+        printf "   ${YELLOW}%-${col1_width}s${RESET}" "12) Certificate Check"
         printf "   ${YELLOW}%-${col2_width}s${RESET}\n" "11) Update Script & Restart"
         
+        printf "   ${RED}%-${col1_width}s${RESET}\n" "0) Exit"
+        
         echo
-        read -rp "   Choose option [0-11]: " choice
+        read -rp "   Choose option [0-12]: " choice
         case $choice in
             1) quick_setup_full ;;
             2) quick_setup_partial ;;
@@ -181,6 +183,7 @@ main_menu() {
                 sleep 2
                 exec sse
                 ;;
+            12) check_certificates ;;
             0)
                 echo
                 log_ok "   Thank you for using Server Setup Essentials! 👋"

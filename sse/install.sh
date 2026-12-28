@@ -45,6 +45,7 @@ FILES=(
     "benchmark.sh"
     "hostname.sh"
     "timezone.sh"
+    "certs.sh"
 )
 
 # Download dependencies (curl)
