@@ -93,8 +93,13 @@ EOF
     chmod +x "${WRAPPER_PATH}"
 fi
 
+NEW_VERSION="unknown"
+if [[ -f "${INSTALL_DIR}/common.sh" ]]; then
+    NEW_VERSION=$(grep -m1 '^SSE_VERSION=' "${INSTALL_DIR}/common.sh" 2>/dev/null | cut -d'"' -f2 || echo "unknown")
+fi
+
 if [[ $IS_UPDATE -eq 1 ]]; then
-    echo -e "\033[0;32m[OK] Update complete! Server Setup Essentials is now up to date.\033[0m"
+    echo -e "\033[0;32m[OK] Update complete! Server Setup Essentials is now at version ${NEW_VERSION}.\033[0m"
 else
-    echo -e "\033[0;32m[OK] Installation complete! You can now launch the tool by typing: sse\033[0m"
+    echo -e "\033[0;32m[OK] Installation complete! (Version: ${NEW_VERSION}) You can now launch the tool by typing: sse\033[0m"
 fi

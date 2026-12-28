@@ -9,7 +9,8 @@
 # - Comprehensive network optimization
 
 export SSE_APP_NAME="SERVER SETUP ESSENTIALS"
-export SSE_VERSION="v2.5.7"
+# SSE_VERSION is defined in common.sh (single source of truth)
+# export SSE_VERSION="v2.5.7"
 
 set -euo pipefail
 
@@ -115,7 +116,8 @@ quick_setup_partial() {
 }
 
 update_script() {
-    echo -e "${CYAN}Fetching latest updates for Server Setup Essentials...${RESET}"
+    local old_version="$SSE_VERSION"
+    echo -e "${CYAN}Fetching latest updates for Server Setup Essentials (current: ${old_version})...${RESET}"
     local install_url="https://raw.githubusercontent.com/ammasood12/Server-Setup-Essentials/main/install.sh"
     
     # Try the root install.sh first, if 404 try the sse/ directory
@@ -124,7 +126,15 @@ update_script() {
     fi
 
     if curl -fsSL "$install_url" | bash; then
-        echo -e "${GREEN}Update completed successfully!${RESET}"
+        local new_version="unknown"
+        if [[ -f "/opt/sse/common.sh" ]]; then
+            new_version=$(grep -m1 '^SSE_VERSION=' /opt/sse/common.sh 2>/dev/null | cut -d'"' -f2 || echo "unknown")
+        fi
+        if [[ "$new_version" != "unknown" && "$new_version" != "$old_version" ]]; then
+            echo -e "${GREEN}Update completed successfully! (${old_version} → ${new_version})${RESET}"
+        else
+            echo -e "${GREEN}Update completed successfully! (Version: ${new_version})${RESET}"
+        fi
     else
         echo -e "${RED}Failed to update. Please check your network connection or repository URL.${RESET}"
         exit 1
