@@ -93,6 +93,12 @@ EOF
     chmod +x "${WRAPPER_PATH}"
 fi
 
+# Migrate existing fallback installations during both install and update.
+(
+    source "$INSTALL_DIR/common.sh"
+    repair_ookla_path
+)
+
 NEW_VERSION="unknown"
 if [[ -f "${INSTALL_DIR}/common.sh" ]]; then
     NEW_VERSION=$(grep -m1 '^SSE_VERSION=' "${INSTALL_DIR}/common.sh" 2>/dev/null | cut -d'"' -f2 || echo "unknown")

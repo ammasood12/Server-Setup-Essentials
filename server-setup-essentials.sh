@@ -229,6 +229,7 @@ main() {
     require_root
     
 
+    repair_ookla_path
     install_script_dependencies
     trap finish_apt_session EXIT
     trap 'echo; log_error "Script interrupted"; exit 1' INT TERM

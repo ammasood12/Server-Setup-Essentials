@@ -365,13 +365,36 @@ pkg_autoremove() {
 }
 
 ###### Official Ookla Speedtest CLI Helpers ######
-is_ookla_speedtest() {
-    if command -v speedtest >/dev/null 2>&1; then
-        if speedtest --version 2>&1 | grep -qi "ookla"; then
-            return 0
-        fi
+repair_ookla_path() {
+    local fallback=/usr/local/bin/speedtest
+    local backup="$fallback.sse-backup"
+    local old_version new_version
+    [[ -f "$fallback" && -x "$fallback" && ! -L "$fallback" && -x /usr/bin/speedtest ]] || return 0
+    [[ ! "$fallback" -ef /usr/bin/speedtest ]] || return 0
+    new_version=$(/usr/bin/speedtest --version 2>&1) || return 0
+    [[ "$new_version" == "Speedtest by Ookla "* ]] || return 0
+    new_version=${new_version#Speedtest by Ookla }
+    new_version=${new_version%% *}
+    [[ "$new_version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || return 0
+    old_version=$("$fallback" --version 2>&1) || return 0
+    [[ "$old_version" == "Speedtest by Ookla 1.2.0."* ]] || return 0
+    old_version=${old_version#Speedtest by Ookla }
+    old_version=${old_version%% *}
+    [[ "$old_version" =~ ^1[.]2[.]0[.][0-9]+$ && "$old_version" != "$new_version" ]] || return 0
+    [[ $(printf '%s\n' "$old_version" "$new_version" | sort -V) == "$old_version"$'\n'"$new_version" ]] || return 0
+
+    if mv -nT "$fallback" "$backup" && [[ ! -e "$fallback" ]]; then
+        hash -r
+        echo "Using Ookla $new_version from /usr/bin/speedtest. Saved $old_version at $backup."
+    else
+        echo "Could not back up $fallback to $backup." >&2
     fi
-    return 1
+}
+
+is_ookla_speedtest() {
+    local version
+    version=$(speedtest --version 2>&1) || return 1
+    [[ "${version,,}" == *ookla* || "$version" == "Speedtest "[0-9]* ]]
 }
 
 install_ookla_speedtest() {
@@ -385,12 +408,9 @@ install_ookla_speedtest() {
     if [[ "$SSE_OS_TYPE" == "debian" ]]; then
         rm -f /etc/apt/sources.list.d/speedtest.list /etc/apt/sources.list.d/ookla_speedtest-cli.list || return 1
         pkg_update || return 1
-        local package
-        for package in speedtest speedtest-cli; do
-            if [[ $(dpkg-query -W -f='${Status}' "$package" 2>/dev/null) == "install ok installed" ]]; then
-                sse_apt remove -y "$package" || return 1
-            fi
-        done
+        if [[ $(dpkg-query -W -f='${Status}' speedtest-cli 2>/dev/null) == "install ok installed" ]]; then
+            sse_apt remove -y speedtest-cli || return 1
+        fi
     elif [[ "$SSE_OS_TYPE" == "alpine" ]]; then
         apk del speedtest speedtest-cli 2>/dev/null || true
         rm -f /usr/local/bin/speedtest-cli /usr/bin/speedtest-cli
@@ -412,15 +432,24 @@ install_ookla_speedtest() {
     local install_success=0
 
     if [[ "$SSE_OS_TYPE" == "debian" ]]; then
-        if [[ "${SSE_APT_WARNINGS[*]}" != *packagecloud.io/ookla/speedtest-cli/* &&
-              -z "$SSE_APT_DIR" ]] &&
-            (set -o pipefail && curl -fsSL "https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh?any=true" | bash) &&
-            refresh_apt_lists; then
-            log_info "Installing official Ookla Speedtest package..."
-            if DEBIAN_FRONTEND=noninteractive sse_apt install -y speedtest; then
-                install_success=1
-            fi
+        if [[ "${SSE_APT_WARNINGS[*]}" == *packagecloud.io/ookla/speedtest-cli/* || -n "$SSE_APT_DIR" ]]; then
+            log_error "APT repository errors prevent setting up the official Ookla repository."
+            return 1
         fi
+        if ! (set -o pipefail && curl -fsSL "https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh?any=true" | bash); then
+            log_error "Failed to configure the official Ookla APT repository."
+            return 1
+        fi
+        if ! refresh_apt_lists || [[ -n "$SSE_APT_DIR" || "${SSE_APT_WARNINGS[*]}" == *packagecloud.io/ookla/speedtest-cli/* ]]; then
+            log_error "Failed to refresh the Ookla APT repository."
+            return 1
+        fi
+        log_info "Installing official Ookla Speedtest package..."
+        if ! DEBIAN_FRONTEND=noninteractive sse_apt install --reinstall -y speedtest; then
+            log_error "APT failed to install the Ookla Speedtest package."
+            return 1
+        fi
+        install_success=1
     elif [[ "$SSE_OS_TYPE" == "centos" ]]; then
         if (set -o pipefail && curl -fsSL "https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.rpm.sh?any=true" | bash); then
             log_info "Installing official Ookla Speedtest package..."
@@ -453,7 +482,8 @@ install_ookla_speedtest() {
     fi
 
     # Step 4: Fallback to direct official binary if package manager repository failed
-    if [[ $install_success -eq 0 ]] || ! is_ookla_speedtest; then
+    hash -r
+    if [[ "$SSE_OS_TYPE" != "debian" && $install_success -eq 0 ]]; then
         log_warn "Repository installation did not complete; attempting official binary fallback..."
         local arch
         arch=$(uname -m)
@@ -476,8 +506,13 @@ install_ookla_speedtest() {
         fi
     fi
 
+    repair_ookla_path
     # Step 5: Verify installation and pre-accept license / GDPR
+    hash -r
     if is_ookla_speedtest; then
+        if [[ $install_success -eq 1 && $(command -v speedtest) == /usr/local/bin/speedtest && -x /usr/bin/speedtest ]]; then
+            log_warn "/usr/local/bin/speedtest takes precedence over the system package at /usr/bin/speedtest."
+        fi
         speedtest --accept-license --accept-gdpr >/dev/null 2>&1 || true
         log_ok "Official Ookla Speedtest CLI installed successfully!"
         return 0

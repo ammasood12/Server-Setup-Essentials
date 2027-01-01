@@ -75,7 +75,7 @@ install_packages() {
         pkg_install "${packages[@]}" && log_ok "Packages installed successfully" || log_error "Some packages failed to install"
     fi
     if [[ $install_ookla -eq 1 ]]; then
-        install_ookla_speedtest
+        install_ookla_speedtest || { pause; return 0; }
     fi
     pause
 }

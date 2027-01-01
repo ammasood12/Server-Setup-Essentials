@@ -95,7 +95,7 @@ benchmark_menu() {
                 "Non-interactive system information check script" \
                 "https://raw.github.com/tdulcet/Linux-System-Information/master/info.sh";
                 pause ;;
-            11) run_speedtest; pause ;;
+            11) run_speedtest || true; pause ;;
             12)  run_generic_command \
                 "Run Libre SpeedTest" \
                 "exec" \
@@ -368,7 +368,7 @@ run_speedtest() {
             view_speedtest_history
             ;;
         6)
-            install_ookla_speedtest
+            install_ookla_speedtest || return 1
             ;;
         *) log_warn "Invalid choice"; return 1 ;;
     esac
