@@ -2,7 +2,7 @@
 #
 # common.sh - Shared utilities, logging, variables, and OS detection
 
-SSE_VERSION="v2.6.1.2"
+SSE_VERSION="v2.6.1.1"
 
 # Strict variable naming convention (global variables prefixed with SSE_)
 SSE_SESSION_IPV4_ONLINE=""
@@ -369,7 +369,7 @@ repair_ookla_path() {
     local fallback=/usr/local/bin/speedtest
     local old_version new_version package_version
     [[ "$SSE_OS_TYPE" == "debian" ]] || return 0
-    [[ ! -L "$fallback" && -x /usr/bin/speedtest ]] || return 0
+    [[ -e "$fallback" && -x /usr/bin/speedtest ]] || return 0
     [[ $(dpkg-query -S /usr/bin/speedtest 2>/dev/null) == "speedtest: /usr/bin/speedtest" ]] || return 0
     package_version=$(dpkg-query -W -f='${Status} ${Version}' speedtest 2>/dev/null) || return 0
     new_version=$(/usr/bin/speedtest --version 2>&1) || return 0
@@ -378,8 +378,10 @@ repair_ookla_path() {
     new_version=${new_version%% *}
     [[ "$new_version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || return 0
     [[ "$package_version" == "install ok installed $new_version-"* || "$package_version" == "install ok installed $new_version" ]] || return 0
-    local link_options=(-sT)
-    if [[ -e "$fallback" ]]; then
+    if [[ -L "$fallback" ]]; then
+        [[ $(readlink -- "$fallback") == /usr/bin/speedtest ]] || return 0
+        dpkg --compare-versions "$new_version" ge 1.2.1 || return 0
+    else
         [[ -f "$fallback" && -x "$fallback" && ! "$fallback" -ef /usr/bin/speedtest ]] || return 0
         old_version=$("$fallback" --version 2>&1) || return 0
         [[ "$old_version" == "Speedtest by Ookla "* ]] || return 0
@@ -387,18 +389,15 @@ repair_ookla_path() {
         old_version=${old_version%% *}
         [[ "$old_version" =~ ^1[.]2[.]0([.][0-9]+)?$ ]] || return 0
         dpkg --compare-versions "$new_version" gt "$old_version" || return 0
-        link_options+=(-f)
-    else
-        dpkg --compare-versions "$new_version" ge 1.2.1 || return 0
     fi
 
-    # Keep cached shell paths working without deleting the fallback first.
-    if ! ln "${link_options[@]}" /usr/bin/speedtest "$fallback"; then
-        echo "Could not link $fallback to /usr/bin/speedtest." >&2
+    if ! rm -- "$fallback"; then
+        echo "Could not remove $fallback." >&2
         return 1
     fi
     hash -r
-    echo "Linked $fallback to /usr/bin/speedtest (Ookla $new_version)."
+    echo "Removed $fallback. Using /usr/bin/speedtest (Ookla $new_version)."
+    echo "If Bash still tries $fallback after exiting SSE, run: hash -d speedtest"
 }
 
 is_ookla_speedtest() {
