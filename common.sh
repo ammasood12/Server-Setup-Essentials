@@ -2,7 +2,7 @@
 #
 # common.sh - Shared utilities, logging, variables, and OS detection
 
-SSE_VERSION="v2.6.0"
+SSE_VERSION="v2.6.1"
 
 # Strict variable naming convention (global variables prefixed with SSE_)
 SSE_SESSION_IPV4_ONLINE=""
@@ -383,16 +383,25 @@ install_ookla_speedtest() {
     # Step 1: Remove conflicting or older versions & prior bintray sources
     log_info "Removing older / conflicting speedtest packages..."
     if [[ "$SSE_OS_TYPE" == "debian" ]]; then
+        rm -f /etc/apt/sources.list.d/speedtest.list /etc/apt/sources.list.d/ookla_speedtest-cli.list || return 1
         pkg_update || return 1
-        sse_apt remove -y speedtest speedtest-cli 2>/dev/null || true
-        rm -f /usr/local/bin/speedtest-cli /usr/bin/speedtest-cli
+        local package
+        for package in speedtest speedtest-cli; do
+            if [[ $(dpkg-query -W -f='${Status}' "$package" 2>/dev/null) == "install ok installed" ]]; then
+                sse_apt remove -y "$package" || return 1
+            fi
+        done
     elif [[ "$SSE_OS_TYPE" == "alpine" ]]; then
         apk del speedtest speedtest-cli 2>/dev/null || true
         rm -f /usr/local/bin/speedtest-cli /usr/bin/speedtest-cli
-    else
-        $SSE_PKG_MANAGER remove -y speedtest speedtest-cli 2>/dev/null || true
-        rm -f /etc/yum.repos.d/bintray-ookla*.repo /etc/yum.repos.d/*speedtest*.repo 2>/dev/null || true
-        rm -f /usr/local/bin/speedtest-cli /usr/bin/speedtest-cli
+    elif [[ "$SSE_OS_TYPE" == "centos" ]]; then
+        rm -f /etc/yum.repos.d/bintray-ookla-rhel.repo || return 1
+        local package
+        for package in speedtest speedtest-cli; do
+            if rpm -q "$package" >/dev/null 2>&1; then
+                "$SSE_PKG_MANAGER" remove -y "$package" || return 1
+            fi
+        done
     fi
 
     # Step 2: Ensure curl is present
@@ -405,7 +414,7 @@ install_ookla_speedtest() {
     if [[ "$SSE_OS_TYPE" == "debian" ]]; then
         if [[ "${SSE_APT_WARNINGS[*]}" != *packagecloud.io/ookla/speedtest-cli/* &&
               -z "$SSE_APT_DIR" ]] &&
-            curl -fsSL https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | bash &&
+            (set -o pipefail && curl -fsSL "https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh?any=true" | bash) &&
             refresh_apt_lists; then
             log_info "Installing official Ookla Speedtest package..."
             if DEBIAN_FRONTEND=noninteractive sse_apt install -y speedtest; then
@@ -413,7 +422,7 @@ install_ookla_speedtest() {
             fi
         fi
     elif [[ "$SSE_OS_TYPE" == "centos" ]]; then
-        if curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.rpm.sh | bash; then
+        if (set -o pipefail && curl -fsSL "https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.rpm.sh?any=true" | bash); then
             log_info "Installing official Ookla Speedtest package..."
             if $SSE_PKG_MANAGER install -y speedtest; then
                 install_success=1
