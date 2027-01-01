@@ -367,27 +367,31 @@ pkg_autoremove() {
 ###### Official Ookla Speedtest CLI Helpers ######
 repair_ookla_path() {
     local fallback=/usr/local/bin/speedtest
-    local backup="$fallback.sse-backup"
-    local old_version new_version
+    local old_version new_version package_version
+    [[ "$SSE_OS_TYPE" == "debian" ]] || return 0
     [[ -f "$fallback" && -x "$fallback" && ! -L "$fallback" && -x /usr/bin/speedtest ]] || return 0
     [[ ! "$fallback" -ef /usr/bin/speedtest ]] || return 0
+    [[ $(dpkg-query -S /usr/bin/speedtest 2>/dev/null) == "speedtest: /usr/bin/speedtest" ]] || return 0
+    package_version=$(dpkg-query -W -f='${Status} ${Version}' speedtest 2>/dev/null) || return 0
     new_version=$(/usr/bin/speedtest --version 2>&1) || return 0
     [[ "$new_version" == "Speedtest by Ookla "* ]] || return 0
     new_version=${new_version#Speedtest by Ookla }
     new_version=${new_version%% *}
     [[ "$new_version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || return 0
+    [[ "$package_version" == "install ok installed $new_version-"* || "$package_version" == "install ok installed $new_version" ]] || return 0
     old_version=$("$fallback" --version 2>&1) || return 0
     [[ "$old_version" == "Speedtest by Ookla 1.2.0."* ]] || return 0
     old_version=${old_version#Speedtest by Ookla }
     old_version=${old_version%% *}
     [[ "$old_version" =~ ^1[.]2[.]0[.][0-9]+$ && "$old_version" != "$new_version" ]] || return 0
-    [[ $(printf '%s\n' "$old_version" "$new_version" | sort -V) == "$old_version"$'\n'"$new_version" ]] || return 0
+    dpkg --compare-versions "$new_version" gt "$old_version" || return 0
 
-    if mv -nT "$fallback" "$backup" && [[ ! -e "$fallback" ]]; then
+    if rm -- "$fallback"; then
         hash -r
-        echo "Using Ookla $new_version from /usr/bin/speedtest. Saved $old_version at $backup."
+        echo "Removed Ookla $old_version from $fallback. Using APT version $new_version."
     else
-        echo "Could not back up $fallback to $backup." >&2
+        echo "Could not remove $fallback." >&2
+        return 1
     fi
 }
 
@@ -506,7 +510,7 @@ install_ookla_speedtest() {
         fi
     fi
 
-    repair_ookla_path
+    repair_ookla_path || return 1
     # Step 5: Verify installation and pre-accept license / GDPR
     hash -r
     if is_ookla_speedtest; then

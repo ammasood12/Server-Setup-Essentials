@@ -103,6 +103,7 @@ run_system_update_enhanced() {
     sub_section "Step 2: Upgrading Packages"
     echo -e "${YELLOW}Note: This may take several minutes...${RESET}"
     pkg_upgrade || { log_error "Package upgrade failed. Cleanup skipped."; return 1; }
+    repair_ookla_path || { pause; return 1; }
     
     sub_section "Step 3: Cleaning Up"
     pkg_autoremove || { log_error "Packages upgraded, but cleanup failed."; return 1; }
