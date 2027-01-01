@@ -15,8 +15,7 @@ fi
 GITHUB_USER="ammasood12"
 GITHUB_REPO="Server-Setup-Essentials"
 BRANCH="main"
-FOLDER="sse"
-RAW_BASE="https://raw.githubusercontent.com/${GITHUB_USER}/${GITHUB_REPO}/${BRANCH}/${FOLDER}"
+RAW_BASE="https://raw.githubusercontent.com/${GITHUB_USER}/${GITHUB_REPO}/${BRANCH}"
 
 # Directory setup
 INSTALL_DIR="/opt/sse"
@@ -69,19 +68,20 @@ else
     echo -e "Downloading files from ${RAW_BASE}..."
 fi
 
+staging=$(mktemp -d "${INSTALL_DIR}/.download.XXXXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+
 for FILE in "${FILES[@]}"; do
-    FILE_URL="${RAW_BASE}/${FILE}"
-    DEST_PATH="${INSTALL_DIR}/${FILE}"
-    
     echo -e "  -> Fetching ${FILE}..."
-    if ! curl -fsSL "$FILE_URL" -o "$DEST_PATH"; then
-        echo -e "\033[0;33m[WARN] Failed to download ${FILE}. If you are developing locally, ensure the file is pushed to the repository.\033[0m"
-    fi
+    curl -fsSL "${RAW_BASE}/${FILE}" -o "$staging/$FILE"
+    test -s "$staging/$FILE"
+    bash -n "$staging/$FILE"
+    chmod 755 "$staging/$FILE"
 done
 
-# Set permissions
-echo -e "Setting permissions..."
-chmod -R +x "${INSTALL_DIR}"
+for FILE in "${FILES[@]}"; do
+    mv -f "$staging/$FILE" "$INSTALL_DIR/$FILE"
+done
 
 # Global command wrapper
 if [[ $IS_UPDATE -eq 0 ]]; then

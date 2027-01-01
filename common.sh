@@ -2,7 +2,7 @@
 #
 # common.sh - Shared utilities, logging, variables, and OS detection
 
-SSE_VERSION="v2.5.7.9"
+SSE_VERSION="v2.6.0"
 
 # Strict variable naming convention (global variables prefixed with SSE_)
 SSE_SESSION_IPV4_ONLINE=""
@@ -182,11 +182,131 @@ init_package_lists() {
 init_package_lists
 
 ###### Package Management Wrappers ######
+SSE_APT_DIR=""
+SSE_APT_WARNINGS=()
+
+finish_apt_session() {
+    local warning
+    for warning in "${SSE_APT_WARNINGS[@]}"; do
+        log_warn "Skipped repository: $warning"
+    done
+    SSE_APT_WARNINGS=()
+    if [[ -n "$SSE_APT_DIR" ]]; then
+        rm -rf -- "$SSE_APT_DIR"
+        SSE_APT_DIR=""
+    fi
+}
+
+sse_apt() {
+    if [[ -n "$SSE_APT_DIR" ]]; then
+        apt-get -o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$SSE_APT_DIR" "$@"
+    else
+        apt-get "$@"
+    fi
+}
+
+# Filter individual list entries and deb822 stanzas in a private copy.
+skip_apt_source() {
+    local url="$1" suite="$2" file
+    if [[ -z "$SSE_APT_DIR" ]]; then
+        SSE_APT_DIR=$(mktemp -d) || return 1
+        for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.{list,sources}; do
+            [[ -f "$file" ]] || continue
+            cp -- "$file" "$SSE_APT_DIR/${file##*/}" || return 1
+        done
+    fi
+    local changed=1
+    for file in "$SSE_APT_DIR"/*.{list,sources}; do
+        [[ -f "$file" ]] || continue
+        awk -v url="$url" -v suite="$suite" -v ext="${file##*.}" '
+            BEGIN { if (ext == "sources") RS = "" }
+            function matches(uri, dist) {
+                sub(/\/+$/, "", uri)
+                return uri == url && (suite == "" || suite == dist)
+            }
+            ext == "list" {
+                line = $0
+                sub(/^[ \t]*deb(-src)?[ \t]+(\[[^]]*\][ \t]+)?/, "", line)
+                split(line, fields, /[ \t]+/)
+                if (line == $0 || !matches(fields[1], fields[2])) print
+                next
+            }
+            {
+                count = split($0, lines, "\n")
+                uris = suites = other = field = ""
+                for (i = 1; i <= count; i++) {
+                    line = lines[i]
+                    if (line ~ /^#/) continue
+                    if (line !~ /^[ \t]/) {
+                        field = tolower(line)
+                        sub(/:.*/, "", field)
+                        sub(/^[^:]+:/, "", line)
+                    }
+                    if (field == "uris") uris = uris " " line
+                    else if (field == "suites") suites = suites " " line
+                    else other = other lines[i] "\n"
+                }
+                sub(/^[ \t]+/, "", uris)
+                sub(/^[ \t]+/, "", suites)
+                nu = split(uris, urls, /[ \t]+/)
+                ns = split(suites, dists, /[ \t]+/)
+                found = 0
+                for (u = 1; u <= nu; u++)
+                    for (s = 1; s <= ns; s++)
+                        if (matches(urls[u], dists[s])) found = 1
+                if (!found) { print $0 "\n"; next }
+                for (u = 1; u <= nu; u++)
+                    for (s = 1; s <= ns; s++)
+                        if (!matches(urls[u], dists[s]))
+                            printf "%sURIs: %s\nSuites: %s\n\n", other, urls[u], dists[s]
+            }
+        ' "$file" > "$file.tmp" || return 1
+        if ! cmp -s "$file" "$file.tmp"; then
+            mv -- "$file.tmp" "$file" || return 1
+            changed=0
+        else
+            rm -f "$file.tmp"
+        fi
+    done
+    return "$changed"
+}
+
+refresh_apt_lists() {
+    local output line url suite host retry
+    local release="^E: The repository '([^ ]+) ([^ ]+) (InRelease|Release)'"
+    local fetch='^E: Failed to fetch ([^ ]+)/dists/([^ /]+)/'
+    while ! output=$(LC_ALL=C sse_apt update -o APT::Update::Error-Mode=any -qq 2>&1); do
+        retry=0
+        while IFS= read -r line; do
+            if [[ $line =~ $release || $line =~ $fetch ]]; then
+                url=${BASH_REMATCH[1]%/}
+                suite=${BASH_REMATCH[2]}
+                host=${url#*://}
+                host=${host%%/*}
+                case "${host%%:*}" in
+                    ubuntu.com|*.ubuntu.com|debian.org|*.debian.org|linuxmint.com|*.linuxmint.com) continue ;;
+                esac
+                [[ "$url" == http://* || "$url" == https://* ]] || continue
+                if skip_apt_source "$url" "$suite"; then
+                    SSE_APT_WARNINGS+=("$line")
+                    retry=1
+                fi
+            fi
+        done <<< "$output"
+        if (( ! retry )); then
+            echo "$output" >&2
+            return 1
+        fi
+    done
+    [[ -z "$output" ]] || echo "$output"
+    return 0
+}
+
 pkg_update() {
-    log_info "Updating package lists (quiet)..."
+    log_info "Updating package lists..."
     case "$SSE_PKG_MANAGER" in
         apk) apk update ;;
-        apt) apt-get update -o APT::Update::Error-Mode=any -q ;;
+        apt) refresh_apt_lists ;;
         yum|dnf)
             # check-update returns 100 when upgrades are available.
             local status=0
@@ -203,7 +323,7 @@ pkg_upgrade() {
     log_info "Upgrading packages..."
     case "$SSE_PKG_MANAGER" in
         apk) apk upgrade ;;
-        apt) DEBIAN_FRONTEND=noninteractive apt-get upgrade --with-new-pkgs -y ;;
+        apt) DEBIAN_FRONTEND=noninteractive sse_apt upgrade --with-new-pkgs -y ;;
         yum|dnf) $SSE_PKG_MANAGER update -y ;;
     esac
 }
@@ -217,8 +337,8 @@ pkg_install() {
             apk add "${packages[@]}"
             ;;
         apt)
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
+            refresh_apt_lists || return 1
+            DEBIAN_FRONTEND=noninteractive sse_apt install -y "${packages[@]}"
             ;;
         yum|dnf) $SSE_PKG_MANAGER install -y "${packages[@]}" ;;
     esac
@@ -229,7 +349,7 @@ pkg_remove() {
     log_info "Removing packages: ${packages[*]}"
     case "$SSE_PKG_MANAGER" in
         apk) apk del "${packages[@]}" ;;
-        apt) apt-get remove -y "${packages[@]}" ;;
+        apt) sse_apt remove -y "${packages[@]}" ;;
         yum|dnf) $SSE_PKG_MANAGER remove -y "${packages[@]}" ;;
     esac
 }
@@ -238,7 +358,7 @@ pkg_autoremove() {
     log_info "Cleaning up unnecessary packages..."
     case "$SSE_PKG_MANAGER" in
         apk) apk cache clean ;;
-        apt) apt-get autoremove -y ;;
+        apt) sse_apt autoremove -y ;;
         yum) yum autoremove -y ;;
         dnf) dnf autoremove -y ;;
     esac
@@ -263,10 +383,9 @@ install_ookla_speedtest() {
     # Step 1: Remove conflicting or older versions & prior bintray sources
     log_info "Removing older / conflicting speedtest packages..."
     if [[ "$SSE_OS_TYPE" == "debian" ]]; then
-        rm -f /etc/apt/sources.list.d/speedtest.list
-        apt-get remove -y speedtest speedtest-cli 2>/dev/null || true
+        pkg_update || return 1
+        sse_apt remove -y speedtest speedtest-cli 2>/dev/null || true
         rm -f /usr/local/bin/speedtest-cli /usr/bin/speedtest-cli
-        pkg_update
     elif [[ "$SSE_OS_TYPE" == "alpine" ]]; then
         apk del speedtest speedtest-cli 2>/dev/null || true
         rm -f /usr/local/bin/speedtest-cli /usr/bin/speedtest-cli
@@ -284,9 +403,12 @@ install_ookla_speedtest() {
     local install_success=0
 
     if [[ "$SSE_OS_TYPE" == "debian" ]]; then
-        if curl -s https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | bash; then
+        if [[ "${SSE_APT_WARNINGS[*]}" != *packagecloud.io/ookla/speedtest-cli/* &&
+              -z "$SSE_APT_DIR" ]] &&
+            curl -fsSL https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | bash &&
+            refresh_apt_lists; then
             log_info "Installing official Ookla Speedtest package..."
-            if DEBIAN_FRONTEND=noninteractive apt-get install -y speedtest; then
+            if DEBIAN_FRONTEND=noninteractive sse_apt install -y speedtest; then
                 install_success=1
             fi
         fi

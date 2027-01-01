@@ -33,7 +33,7 @@ install_packages() {
             install_ookla=1
             ;;
         4) 
-            run_system_update_enhanced
+            run_system_update_enhanced || pause
             return
             ;;
         5) 
@@ -117,6 +117,9 @@ run_system_update_enhanced() {
         fi
     fi
     
-    log_ok "System update completed successfully"
-    pause
+    log_ok "System update completed"
+    if [[ ${1:-} != setup ]]; then
+        finish_apt_session
+        pause
+    fi
 }
