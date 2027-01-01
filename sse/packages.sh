@@ -81,26 +81,31 @@ install_packages() {
 }
 
 run_system_update_enhanced() {
+    local confirm
     section_title "System Update & Upgrade"
     
     echo -e "${YELLOW}This will perform the following actions:${RESET}"
     echo "  🔄 Update package lists"
     echo "  ⬆️  Upgrade installed packages"
-    echo "  🧹 Clean up unnecessary packages"
+    if [[ "$SSE_PKG_MANAGER" == apk ]]; then
+        echo "  🧹 Clear the package cache"
+    else
+        echo "  🧹 Remove unused dependencies"
+    fi
     echo
     
-    read -rp "   Proceed with system update? (y/N): " confirm
+    read -rp "   Proceed with system update? (y/N): " confirm || return 1
     [[ $confirm =~ ^[Yy]$ ]] || { log_warn "Update cancelled"; return 1; }
     
     sub_section "Step 1: Updating Package Lists"
-    pkg_update
+    pkg_update || { log_error "Package list update failed. Upgrade skipped."; return 1; }
     
     sub_section "Step 2: Upgrading Packages"
     echo -e "${YELLOW}Note: This may take several minutes...${RESET}"
-    pkg_upgrade
+    pkg_upgrade || { log_error "Package upgrade failed. Cleanup skipped."; return 1; }
     
     sub_section "Step 3: Cleaning Up"
-    pkg_autoremove
+    pkg_autoremove || { log_error "Packages upgraded, but cleanup failed."; return 1; }
     
     if [[ "$SSE_OS_TYPE" == "centos" ]]; then
         if [[ -f /var/run/reboot-required ]] || needs-restarting -r 2>/dev/null | grep -q "Reboot is required"; then

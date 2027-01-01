@@ -46,7 +46,7 @@ quick_setup_full() {
     [[ $confirm =~ ^[Yy]$ ]] || { log_warn "Quick setup cancelled"; return; }
     
     sub_section "Step 1: System Update"
-    run_system_update_enhanced
+    run_system_update_enhanced || { pause; return 0; }
     
     sub_section "Step 2: Swap Configuration"
     cleanup_existing_swap
@@ -95,7 +95,7 @@ quick_setup_partial() {
     [[ $confirm =~ ^[Yy]$ ]] || { log_warn "Quick setup cancelled"; return; }
     
     sub_section "Step 1: System Update"
-    run_system_update_enhanced
+    run_system_update_enhanced || { pause; return 0; }
     
     sub_section "Step 2: Swap Configuration"
     cleanup_existing_swap
@@ -186,7 +186,7 @@ main_menu() {
             7) network_tools_menu ;;
             8) logs_optimization_menu ;;
             9) benchmark_menu ;;
-            10) run_system_update_enhanced ;;
+            10) run_system_update_enhanced || pause ;;
             11)
                 update_script
                 echo -e "${GREEN}Restarting Server Setup Essentials...${RESET}"

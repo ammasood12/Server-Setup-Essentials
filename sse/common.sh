@@ -186,9 +186,16 @@ pkg_update() {
     log_info "Updating package lists (quiet)..."
     case "$SSE_PKG_MANAGER" in
         apk) apk update ;;
-        apt) apt-get update -qq -y ;;
-        yum) yum check-update -q -y || true ;;
-        dnf) dnf check-update -q -y || true ;;
+        apt) apt-get update -o APT::Update::Error-Mode=any -q ;;
+        yum|dnf)
+            # check-update returns 100 when upgrades are available.
+            local status=0
+            "$SSE_PKG_MANAGER" check-update -q -y || status=$?
+            if (( status != 0 && status != 100 )); then
+                return "$status"
+            fi
+            ;;
+        *) log_error "Unsupported package manager: $SSE_PKG_MANAGER"; return 1 ;;
     esac
 }
 
@@ -196,7 +203,7 @@ pkg_upgrade() {
     log_info "Upgrading packages..."
     case "$SSE_PKG_MANAGER" in
         apk) apk upgrade ;;
-        apt) DEBIAN_FRONTEND=noninteractive apt-get upgrade -y ;;
+        apt) DEBIAN_FRONTEND=noninteractive apt-get upgrade --with-new-pkgs -y ;;
         yum|dnf) $SSE_PKG_MANAGER update -y ;;
     esac
 }
@@ -231,7 +238,7 @@ pkg_autoremove() {
     log_info "Cleaning up unnecessary packages..."
     case "$SSE_PKG_MANAGER" in
         apk) apk cache clean ;;
-        apt) apt-get autoremove -y --purge ;;
+        apt) apt-get autoremove -y ;;
         yum) yum autoremove -y ;;
         dnf) dnf autoremove -y ;;
     esac
